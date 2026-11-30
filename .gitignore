@@ -1,0 +1,18 @@
+build
+mx.scratch
+!.settings
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# 工具缓存
+.cache/
+compile_commands.json
+
+# 零散编译产物（一般都在 build 下，保险）
+*.o
+*.elf
+*.bin
+*.map
+*.hex

@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>communication_pkg</name>
+  <version>0.1.0</version>
+  <description>Gongchuang robot communication.</description>
+  <maintainer email="Kristinblue@users.noreply.github.com">Kristin</maintainer>
+  <license>Proprietary</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>robot_interfaces</depend>
+  <depend>serial_driver</depend>
+  <build_depend>asio_cmake_module</build_depend>
+  <build_depend>asio</build_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

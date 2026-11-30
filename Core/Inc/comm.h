@@ -1,0 +1,90 @@
+/**
+  ******************************************************************************
+  * @file    comm.h
+  * @brief   上位机通信协议（USART2，115200，6 字节定长帧）
+  *
+  *  帧格式：  AA 55 | CMD | D0  D1 (int16 小端) | SUM
+  *  SUM = (AA+55+CMD+D0+D1) & 0xFF
+  *
+  *  一次发送 = 若干个 6 字节帧直接拼在一起（无分隔符）
+  ******************************************************************************
+  */
+#ifndef __COMM_H
+#define __COMM_H
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#include <stdint.h>
+#include <stdbool.h>
+#include "main.h"     /* 提供 UART_HandleTypeDef */
+
+/* ================= 下行命令字（PC -> MCU） ================= */
+#define CMD_RESERVED      0x00u   /* 保留（红蓝方由上位机设置，不再查询） */
+#define CMD_STRAIGHT      0x01u   /* 前后误差：正=前进，负=后退（送 PID） */
+#define CMD_TURN          0x02u   /* 转向误差：正=右，负=左（送 PID） */
+#define CMD_GRAB          0x03u   /* 夹爪：0=开，1=关 */
+#define CMD_CAM_ANGLE     0x04u   /* 相机俯角：0=水平，向下为正（0~80） */
+#define CMD_TURN_ANGLE    0x05u   /* 相对转角（一次性）：正=顺时针 */
+#define CMD_ANGLE_CALIB   0x06u   /* 绝对角度校准（语义待定，当前忽略） */
+#define CMD_STRAIGHT_DIS  0x07u   /* 距离直行：厘米，正=前进，负=后退 */
+#define CMD_STOP          0x08u   /* 停车 */
+
+/* ================= 上行命令字（MCU -> PC） ================= */
+/* 注意：0x00 在香橙派那边是 Feedback::FLAG（队伍上报：0=红 1=蓝），
+ * 所以启动/复位改用 0x09，否则按 PA0 发 00,1 会被误判成"蓝方"。*/
+#define FB_START          0x09u   /* 启动/复位：1=启动任务，2=复位 */
+#define FB_ANGLE          0x01u   /* 绝对角度 0~360，逆时针增大，50Hz 上报 */
+#define FB_STRAIGHT_DONE  0x07u   /* 定距直行完成，数据位填 0 */
+
+
+/* 启动 USART2 的 DMA + IDLE 接收 */
+void Comm_Init(void);
+
+/* 由 main.c 的 HAL_UARTEx_RxEventCallback 调用（huart = 实际收到数据的那个串口）*/
+void COMM_RxCallback(UART_HandleTypeDef *huart, uint16_t Size);
+
+/* 主循环调用：处理待发送的上行帧（非阻塞，内部才真正发） */
+void Comm_SendTask(void);
+
+/* 接收看门狗：串口出错后自动重新挂上 DMA 接收（主循环每 500ms 调一次即可）*/
+void Comm_RxWatchdog(void);
+
+/* ---------- 下行状态读取 ---------- */
+int16_t  Comm_GetXpx(void);         /* x 像素差 */
+int16_t  Comm_GetYpx(void);         /* y 像素差 */
+uint8_t  Comm_GetGrab(void);        /* 0=开 1=关 */
+uint8_t  Comm_GetCamAngle(void);    /* 0~80 */
+uint32_t Comm_GetLastRxMs(void);    /* 最后一个有效帧的时间戳 */
+uint32_t Comm_GetRxCount(void);     /* 累计收到的有效帧数（调试用）*/
+uint8_t  Comm_GetLastCmd(void);      /* 最近收到的命令字（调试用）*/
+
+/* 调试用：从 FIFO 里取一条收到的命令，返回 false 表示队列空 */
+bool     Comm_GetLog(uint8_t *cmd, int16_t *val);
+/* 主循环调用：取一条 ASCII 命令回显（"#TK=400"），返回字节数，0 = 没有 */
+uint8_t  Comm_GetEcho(char *buf);
+uint32_t Comm_GetLogDrop(void);       /* 因队列满被丢弃的条数 */
+
+/* ---------- 一次性事件（读后自动清除） ---------- */
+bool Comm_TakeTurnAngle(int16_t *deg);
+bool Comm_TakeMoveCm(int16_t *cm);
+bool Comm_TakeStop(void);          /* 收到过 08 停车：读后自动清除 */
+
+
+
+/* ---------- 上行发送 ---------- */
+/* 只置标志，由 Comm_SendTask 在主循环里真正发出 */
+void Comm_SendStart(uint8_t v);              /* 1 = 启动任务，2 = 复位 */
+
+/* 立即发送（会阻塞约 0.5ms，只能主循环调用） */
+void Comm_SendAngle(uint16_t deg);           /* 绝对角度 0~360 */
+
+/* 中断里调用：只置标志，主循环真正发送 */
+void Comm_QueueStraightDone(void);           /* 定距直行完成回包 */
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* __COMM_H */

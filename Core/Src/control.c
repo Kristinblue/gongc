@@ -1,0 +1,616 @@
+/**
+  ******************************************************************************
+  * @file    control.c
+  * @brief   底盘控制：视觉追踪 / 定角转向 / 盲走距离
+  *
+  *  Control_Update() 必须在 TIM2 的 20ms 中断里调用。
+  ******************************************************************************
+  */
+#include "control.h"
+#include "comm.h"
+#include "encoder.h"
+#include "motor.h"
+#include "gyro.h"
+#include "tim.h"
+#include "main.h"
+#include <math.h>
+
+/* 控制状态 */
+typedef enum
+{
+    CTRL_IDLE = 0,
+    CTRL_TRACK,
+    CTRL_TURN,
+    CTRL_MOVE
+} CtrlState;
+
+static CtrlState s_state;
+
+/* 调试观察结构体（供 Live Watch 读取）*/
+volatile DBG_Type    g_dbg;
+static volatile float s_v_out;      /* 上一次实际输出的前进分量 */
+static volatile float s_w_out;      /* 上一次实际输出的转向分量 */
+
+/* 定角转向 */
+static float   s_turn_target;
+static uint8_t s_turn_active;
+static uint8_t s_brake_cnt;         /* 到位后剩余刹车拍数 */
+
+/* 盲走距离 */
+static int32_t s_move_start;
+static int32_t s_move_target;
+static uint8_t s_move_active;
+
+/* 一次性动作的安全计时（TURN / MOVE 兜底）*/
+static uint32_t s_oneshot_ms;      /* 进入 TURN / MOVE 的时刻 */
+static int32_t  s_move_last_enc;   /* MOVE 堵转检测用 */
+static uint32_t s_move_last_ms;
+
+/* 舵机：只在值变化时写 CCR */
+static uint8_t  s_cam_last;
+static uint8_t  s_grab_last;
+static uint32_t s_grab_ms;        /* 开始关夹爪的时刻 */
+static uint8_t  s_grab_relaxed;   /* 1 = 已停信号（舵机自由）*/
+
+/* 视觉追踪增益（运行时可改）*/
+static float s_kp_x = CTRL_KP_X;
+static float s_kp_y = CTRL_KP_Y;
+
+/* 上电后是否已经把当前朝向记为 0 度 */
+static uint8_t s_yaw_zeroed;
+
+/* 视觉 -> 陀螺仪闭环转向（运行时可串口调整）*/
+static float    s_trk_yaw_tgt;      /* 目标航向角（每次收到视觉帧时更新）*/      /* 目标航向角（每次收到视觉帧时更新）*/
+static uint32_t s_trk_rx_cnt;       /* 上一帧的接收计数，用来判断有没有新的视觉帧 */
+static uint8_t  s_trk_tgt_ok;       /* 1 = 已经拿到过视觉帧 */
+static CtrlState s_prev_state;      /* 上一拍的状态，用来检测"刚进入 TRACK" */
+
+/* 可运行时调整的参数（默认值来自 control.h，串口 ASCII 修改）*/
+static float s_pix_dead  = CTRL_PIX_DEAD;      /* PD：已对准死区 px */
+static float s_pix_dead_y = CTRL_PIX_DEAD_Y;   /* PY：前后死区 px */
+static float s_trk_kp    = CTRL_TRK_KP;        /* TK：角度误差 -> 转向量 */
+static float s_trk_kd    = CTRL_TRK_KD;        /* TD：角速度阻尼 */
+static float s_trk_maxw  = CTRL_TRK_MAX_W;     /* TW：转向速度上限 */
+static float s_trk_tol   = CTRL_TRK_TOL_DEG;   /* TT：停转容差（度）*/
+
+/* 速度环积分项（左右各一个）*/
+static float s_spd_i_l;
+static float s_spd_i_r;
+static float s_tgt_l;               /* 上一拍的目标，用来检测方向翻转 */
+static float s_tgt_r;
+
+/* ============================================================
+ * 工具函数
+ * ============================================================ */
+static int16_t clamp_i16(float v, int16_t lo, int16_t hi)
+{
+    if (v > (float)hi) { return hi; }
+    if (v < (float)lo) { return lo; }
+    return (int16_t)v;
+}
+
+/* 角度归一化到 -180 ~ +180
+ * 用 fmodf 而不是 while 减法：输入一旦是大数（比如串口把 kx 设成天文数字），
+ * while 版会循环几百万次，float 精度不够时甚至减不动 -> 死循环卡死控制中断。*/
+static float wrap180(float a)
+{
+    if (!((a > -1.0e9f) && (a < 1.0e9f))) { return 0.0f; }   /* NaN / inf 兜底 */
+
+    a = fmodf(a, 360.0f);                                   /* -> (-360, 360) */
+
+    if (a >   180.0f) { a -= 360.0f; }
+    if (a <  -180.0f) { a += 360.0f; }
+    return a;
+}
+
+/* 左右轮平均累计计数 */
+static int32_t enc_avg(void)
+{
+    return (Encoder_GetTotalL() + Encoder_GetTotalR()) / 2;
+}
+
+/* ============================================================
+ * 舵机更新（只在变化时写，避免每 20ms 重复写）
+ * ============================================================ */
+static void servo_update(void)
+{
+    uint8_t cam  = Comm_GetCamAngle();
+    uint8_t grab = Comm_GetGrab();
+
+    if (cam != s_cam_last)
+    {
+        s_cam_last = cam;
+
+        uint32_t ccr = (uint32_t)SERVO_CAM_CCR_0DEG
+                     + ((uint32_t)cam * ((uint32_t)SERVO_CAM_CCR_80DEG - (uint32_t)SERVO_CAM_CCR_0DEG)) / 80u;
+        __HAL_TIM_SET_COMPARE(&htim9, TIM_CHANNEL_1, ccr);
+        g_dbg.cam_ccr = (uint16_t)ccr;
+    }
+
+    if (grab != s_grab_last)
+    {
+        uint32_t gccr;
+
+        s_grab_last    = grab;
+        s_grab_relaxed = 0u;
+
+        if (grab != 0u)
+        {
+            s_grab_ms = HAL_GetTick();          /* 关：先全力夹 */
+            gccr      = (uint32_t)SERVO_GRAB_CLOSE_CCR;
+        }
+        else
+        {
+            gccr = (uint32_t)SERVO_GRAB_OPEN_CCR;
+        }
+
+        __HAL_TIM_SET_COMPARE(&htim9, TIM_CHANNEL_2, gccr);
+        g_dbg.grab_ccr = (uint16_t)gccr;
+    }
+
+    /* 关满 GRIP_CLOSE_HOLD_MS 后停信号：舵机松，零扭矩零发热，避免堵转 */
+    if ((s_grab_last != 0u) && (s_grab_relaxed == 0u) &&
+        ((HAL_GetTick() - s_grab_ms) >= GRIP_CLOSE_HOLD_MS))
+    {
+        s_grab_relaxed = 1u;
+        __HAL_TIM_SET_COMPARE(&htim9, TIM_CHANNEL_2, 0u);
+        g_dbg.grab_ccr = 0u;
+    }
+}
+
+/* ============================================================
+ * 刷新调试结构体（供 Live Watch 观察）
+ * ============================================================ */
+static void dbg_update(void)
+{
+    g_dbg.x_px    = Comm_GetXpx();
+    g_dbg.y_px    = Comm_GetYpx();
+    g_dbg.grab    = Comm_GetGrab();
+    g_dbg.cam     = Comm_GetCamAngle();
+
+    g_dbg.v       = s_v_out;
+    g_dbg.w       = s_w_out;
+    g_dbg.state   = (uint8_t)s_state;
+
+    g_dbg.spd_l   = Encoder_GetSpeedL();
+    g_dbg.spd_r   = Encoder_GetSpeedR();
+    g_dbg.total_l = Encoder_GetTotalL();
+    g_dbg.total_r = Encoder_GetTotalR();
+    g_dbg.yaw     = GYRO_GetYaw();
+
+    g_dbg.rx_cnt  = Comm_GetRxCount();
+}
+
+/* ============================================================
+ * 对外接口
+ * ============================================================ */
+void Control_Init(void)
+{
+    s_state        = CTRL_IDLE;
+    s_turn_active  = 0u;
+    s_move_active  = 0u;
+    s_cam_last     = 0xFFu;
+    s_grab_last    = 0xFFu;
+    s_grab_relaxed = 0u;
+    s_grab_ms      = 0u;
+
+    /* 上电不在这里写 CCR：保持 0xFF，让第 1 次 servo_update 按上位机默认值写
+       （默认：夹爪关、相机下俯 30 度，见 Comm_Init）*/
+    g_dbg.cam_ccr  = 0u;
+    g_dbg.grab_ccr = 0u;
+}
+
+/* kx / ky 必须限幅：串口能发任意数字，不钳住会让目标角变成天文数字 */
+void Control_SetKpX(float kp)
+{
+    if (kp < 0.0f)  { kp = 0.0f; }
+    if (kp > 0.10f) { kp = 0.10f; }
+    s_kp_x = kp;
+}
+
+void Control_SetKpY(float kp)
+{
+    if (kp < 0.0f)  { kp = 0.0f; }
+    if (kp > 0.20f) { kp = 0.20f; }
+    s_kp_y = kp;
+}
+
+/* ---- 运行时可调参数（串口 ASCII 命令，见 comm.c） ---- */
+void Control_SetPixDead(float v)
+{
+    if (v < 5.0f)   { v = 5.0f; }
+    if (v > 300.0f) { v = 300.0f; }
+    s_pix_dead = v;
+}
+
+void Control_SetPixDeadY(float v)
+{
+    if (v < 5.0f)   { v = 5.0f; }
+    if (v > 300.0f) { v = 300.0f; }
+    s_pix_dead_y = v;
+}
+
+void Control_SetTrkKp(float v)
+{
+    if (v < 0.0f) { v = 0.0f; }
+    if (v > 5.0f) { v = 5.0f; }
+    s_trk_kp = v;
+}
+
+void Control_SetTrkKd(float v)
+{
+    if (v < 0.0f) { v = 0.0f; }
+    if (v > 2.0f) { v = 2.0f; }
+    s_trk_kd = v;
+}
+
+void Control_SetTrkMaxW(float v)
+{
+    if (v < 0.5f)  { v = 0.5f; }
+    if (v > 10.0f) { v = 10.0f; }
+    s_trk_maxw = v;
+}
+
+void Control_SetTrkTol(float v)
+{
+    if (v < 0.2f)  { v = 0.2f; }
+    if (v > 10.0f) { v = 10.0f; }
+    s_trk_tol = v;
+}
+
+void Control_GetKp(float *kp_x, float *kp_y)
+{
+    if (kp_x) { *kp_x = s_kp_x; }
+    if (kp_y) { *kp_y = s_kp_y; }
+}
+
+void Control_Stop(void)
+{
+    Motor_Stop();
+    s_state       = CTRL_IDLE;
+    s_turn_active = 0u;
+    s_move_active = 0u;
+    s_spd_i_l     = 0.0f;
+    s_spd_i_r     = 0.0f;
+}
+
+/* ============================================================
+ * 速度环：单轮 PI
+ *   target: 逻辑速度 -100~100
+ *   meas  : 编码器实测 mm/s
+ *   返回  : 修正后的逻辑速度 -100~100
+ * ============================================================ */
+static float speed_pi(float target, float meas, float *integ)
+{
+#if SPD_LOOP_EN
+    float err;
+    float out;
+
+    if (fabsf(target) < SPD_MIN_UNIT)
+    {
+        *integ = 0.0f;                      /* 目标接近 0 时清积分 */
+        return target;
+    }
+
+    err = target * SPD_MMPS_PER_UNIT - meas;
+
+    /* 抗积分饱和：输出已经顶到限幅、且误差还在往同方向推时，停止积分 */
+    out = target + SPD_KP * err + *integ;
+    if (!(((out >= 100.0f) && (err > 0.0f)) || ((out <= -100.0f) && (err < 0.0f))))
+    {
+        *integ += err * SPD_KI;
+        if (*integ >  SPD_I_MAX) { *integ =  SPD_I_MAX; }
+        if (*integ < -SPD_I_MAX) { *integ = -SPD_I_MAX; }
+    }
+
+    out = target + SPD_KP * err + *integ;
+
+    if (out >  100.0f) { out =  100.0f; }
+    if (out < -100.0f) { out = -100.0f; }
+    return out;
+#else
+    (void)meas;
+    (void)integ;
+    return target;
+#endif
+}
+
+void Control_SetWheelSpeed(float left, float right)
+{
+    float l;
+    float r;
+
+    /* 目标方向翻转时清掉积分：否则积分要好几秒才能从一头爬到另一头，
+       转向来回切时会长时间跟不上指令 */
+    if ((left  * s_tgt_l) < 0.0f) { s_spd_i_l = 0.0f; }
+    if ((right * s_tgt_r) < 0.0f) { s_spd_i_r = 0.0f; }
+    s_tgt_l = left;
+    s_tgt_r = right;
+
+    /* 记录目标速度，供串口观察 */
+    g_dbg.tgt_l = left  * SPD_TRIM_L * SPD_MMPS_PER_UNIT;
+    g_dbg.tgt_r = right * SPD_TRIM_R * SPD_MMPS_PER_UNIT;
+
+    l = speed_pi(left  * SPD_TRIM_L, Encoder_GetSpeedL(), &s_spd_i_l);
+    r = speed_pi(right * SPD_TRIM_R, Encoder_GetSpeedR(), &s_spd_i_r);
+
+    Motor_Set(clamp_i16(l, -100, 100), clamp_i16(r, -100, 100));
+}
+
+
+/* ============================================================
+ * 20ms 周期调用
+ * ============================================================ */
+void Control_Update(void)
+{
+    int16_t tmp;
+    float   yaw_now;
+
+    /* ---------- ⓿ 收到若干帧陀螺仪数据后，把当前朝向记为 0 度 ---------- */
+    if ((s_yaw_zeroed == 0u) && (GYRO_GetFrames() > 10u))
+    {
+        s_yaw_zeroed = 1u;
+        GYRO_ZeroYaw();
+    }
+
+    /* 当前航向角 */
+    yaw_now = GYRO_GetYaw();
+
+    /* 刚进入 TRACK（从 TURN / MOVE / IDLE 回来）：丢掉旧目标，等新的视觉帧再转 */
+    if ((s_state == CTRL_TRACK) && (s_prev_state != CTRL_TRACK))
+    {
+        s_trk_tgt_ok = 0u;
+    }
+    s_prev_state = s_state;
+
+    /* ---------- 08 停车：任何状态都立刻停（含 TURN / MOVE 中途）----------
+       在串口中断里只置标志，这里在主控制节拍里真正执行，避免抢 PWM。*/
+    if (Comm_TakeStop())
+    {
+        Control_Stop();
+        (void)Comm_TakeTurnAngle(&tmp);
+        (void)Comm_TakeMoveCm(&tmp);
+        s_v_out = 0.0f;
+        s_w_out = 0.0f;
+        dbg_update();
+        return;
+    }
+
+    g_dbg.turn_err = 0.0f;      /* 非 TURN 状态时清零，TURN 分支里会覆盖 */
+
+    /* ---------- ① 失联保护 ----------
+       只在 TRACK 生效：TURN / MOVE 是一次性命令，执行期间上位机不会发东西，
+       若也按超时处理会把转向/直行在中途打断。 */
+    if ((s_state != CTRL_TURN) && (s_state != CTRL_MOVE) &&
+        ((HAL_GetTick() - Comm_GetLastRxMs()) > CTRL_RX_TIMEOUT_MS))
+    {
+        Motor_Stop();
+        s_state       = CTRL_IDLE;
+        s_turn_active = 0u;
+        s_move_active = 0u;
+        (void)Comm_TakeTurnAngle(&tmp);      /* 丢掉挂起的一次性命令 */
+        (void)Comm_TakeMoveCm(&tmp);
+
+        s_v_out = 0.0f;
+        s_w_out = 0.0f;
+        dbg_update();
+        return;
+    }
+
+    if (s_state == CTRL_IDLE)
+    {
+        s_state = CTRL_TRACK;                /* 数据恢复 -> 回到追踪 */
+    }
+
+    /* ---------- ② 一次性命令触发（MOVE 优先于 TURN） ---------- */
+    if ((s_move_active == 0u) && Comm_TakeMoveCm(&tmp))
+    {
+        s_turn_active = 0u;
+        s_move_active = 1u;
+        s_move_target = (int32_t)(((float)tmp * CTRL_CM_TO_MM) / ENCODER_MM_PER_COUNT);
+        s_move_start  = enc_avg();
+        s_state       = CTRL_MOVE;
+
+        s_oneshot_ms    = HAL_GetTick();
+        s_move_last_enc = enc_avg();
+        s_move_last_ms  = HAL_GetTick();
+    }
+    else if ((s_turn_active == 0u) && Comm_TakeTurnAngle(&tmp))
+    {
+        s_move_active = 0u;
+        s_turn_active = 1u;
+        /* 正 = 右转（顺时针）*/
+        s_turn_target = GYRO_GetYaw() + (CTRL_YAW_DIR * (float)tmp);
+        s_brake_cnt   = CTRL_TURN_BRAKE_TICKS;
+        s_state       = CTRL_TURN;
+
+        s_oneshot_ms  = HAL_GetTick();
+    }
+
+    /* ---------- 一次性动作的安全兜底 ----------
+       TURN / MOVE 靠自身条件退出，一旦陀螺仪掉线 / 轮子堵转就永远退不出，
+       车会原地一直转或一直往前顶。这里加时间上限 + 掉线/堵转检测。*/
+    if ((s_state == CTRL_TURN) || (s_state == CTRL_MOVE))
+    {
+        uint8_t abort = 0u;
+
+        if ((HAL_GetTick() - s_oneshot_ms) > CTRL_ONESHOT_TIMEOUT_MS)
+        {
+            abort = 1u;                                  /* 超时 */
+        }
+
+        if ((s_state == CTRL_TURN) && (!GYRO_IsOnline()))
+        {
+            abort = 1u;                                  /* 陀螺仪掉线：yaw 冻结，误差永远不会收敛 */
+        }
+
+        if (s_state == CTRL_MOVE)
+        {
+            int32_t e = enc_avg();
+
+            if (e != s_move_last_enc)
+            {
+                s_move_last_enc = e;
+                s_move_last_ms  = HAL_GetTick();
+            }
+            else if ((HAL_GetTick() - s_move_last_ms) > CTRL_MOVE_STALL_MS)
+            {
+                abort = 1u;                              /* 编码器不涨：堵转 / 编码器坏 */
+            }
+        }
+
+        if (abort != 0u)
+        {
+            Motor_Stop();
+            (void)Comm_TakeTurnAngle(&tmp);
+            (void)Comm_TakeMoveCm(&tmp);
+            s_turn_active = 0u;
+            s_move_active = 0u;
+            s_state       = CTRL_TRACK;
+            s_v_out       = 0.0f;
+            s_w_out       = 0.0f;
+            dbg_update();
+            return;
+        }
+    }
+
+    /* ---------- ③ 按状态执行 ---------- */
+    switch (s_state)
+    {
+    /* ===== 定角转向 ===== */
+    case CTRL_TURN:
+    {
+        float err = wrap180(s_turn_target - yaw_now);
+
+        g_dbg.turn_err = err;                 /* 供串口观察 */
+        g_dbg.turn_tgt = s_turn_target;
+
+        if (fabsf(err) < CTRL_TURN_TOL_DEG)
+        {
+            /* 到位：先刹车几拍把惯性吃掉，再回 TRACK */
+            if (s_brake_cnt > 0u)
+            {
+                s_brake_cnt--;
+                Motor_Brake();
+            }
+            else
+            {
+                Motor_Stop();
+                s_turn_active = 0u;
+                s_state       = CTRL_TRACK;
+            }
+            s_v_out = 0.0f;
+            s_w_out = 0.0f;
+        }
+        else
+        {
+            float turn = CTRL_YAW_DIR * err;      /* 统一到"物理右转为正" */
+            float w;
+
+            s_brake_cnt = CTRL_TURN_BRAKE_TICKS; /* 没到位就重置刹车计数 */
+
+            /* PD：比例项 + 角速度阻尼（抑制过冲）*/
+            float rate = CTRL_YAW_DIR * GYRO_GetWz();   /* 物理右转为正 */
+            w = (CTRL_TURN_KP * turn) - (CTRL_TURN_KD * rate);
+
+            if (w >  CTRL_TURN_MAX_W) { w =  CTRL_TURN_MAX_W; }
+            if (w < -CTRL_TURN_MAX_W) { w = -CTRL_TURN_MAX_W; }
+
+            /* 正 = 右转 -> 左轮前进、右轮后退 */
+            Control_SetWheelSpeed(w, -w);
+            s_v_out = 0.0f;
+            s_w_out = w;
+        }
+        break;
+    }
+
+    /* ===== 盲走距离 ===== */
+    case CTRL_MOVE:
+    {
+        int32_t done = enc_avg() - s_move_start;
+        int32_t ad   = (done < 0) ? -done : done;
+        int32_t at   = (s_move_target < 0) ? -s_move_target : s_move_target;
+
+        if (ad >= at)
+        {
+            Motor_Stop();
+            Comm_QueueStraightDone();      /* 通知上位机：定距直行完成 */
+            s_move_active = 0u;
+            s_state       = CTRL_TRACK;
+        }
+        else
+        {
+            int16_t sp = (s_move_target >= 0) ? (int16_t)CTRL_MOVE_SPEED
+                                              : (int16_t)(-CTRL_MOVE_SPEED);
+            Control_SetWheelSpeed((float)sp, (float)sp);
+            s_v_out = (float)sp;
+            s_w_out = 0.0f;
+        }
+        break;
+    }
+
+    /* ===== 视觉追踪（默认） ===== */
+    case CTRL_TRACK:
+    default:
+    {
+        float dx = (float)Comm_GetXpx();     /* 转向误差：正 = 目标在右 */
+        float dy = (float)Comm_GetYpx();     /* 前后误差：正 = 前进 */
+        uint32_t rx = Comm_GetRxCount();
+
+        float v = s_kp_y * dy;
+        float w = 0.0f;
+
+        /* ---- ① 收到新的视觉帧：把像素误差换算成"目标航向角" ---- */
+        if (rx != s_trk_rx_cnt)
+        {
+            s_trk_rx_cnt = rx;
+            s_trk_tgt_ok = 1u;
+
+            if (fabsf(dx) < s_pix_dead)
+            {
+                s_trk_yaw_tgt = yaw_now;                 /* 已经对准：锁住当前朝向 */
+            }
+            else
+            {
+                s_trk_yaw_tgt = yaw_now
+                              + (CTRL_YAW_DIR * dx * s_kp_x * CTRL_PX2DEG_K);
+            }
+        }
+
+        /* ---- ② 陀螺仪闭环（50Hz）：精确转到目标角，误差够了就停 ---- */
+        if (s_trk_tgt_ok != 0u)
+        {
+            float err  = wrap180(s_trk_yaw_tgt - yaw_now);
+            float turn = CTRL_YAW_DIR * err;              /* 统一到"物理右转为正" */
+            float rate = CTRL_YAW_DIR * GYRO_GetWz();
+
+            g_dbg.turn_err = err;
+
+            if (fabsf(turn) >= s_trk_tol)
+            {
+                w = (s_trk_kp * turn) - (s_trk_kd * rate);
+
+                if (w >  s_trk_maxw) { w =  s_trk_maxw; }
+                if (w < -s_trk_maxw) { w = -s_trk_maxw; }
+            }
+        }
+
+        /* ---- ③ 前进分量 ---- */
+        if (fabsf(dy) < s_pix_dead_y) { v = 0.0f; }
+        if (v >  CTRL_V_MAX) { v =  CTRL_V_MAX; }
+        if (v < -CTRL_V_MAX) { v = -CTRL_V_MAX; }
+
+        Control_SetWheelSpeed(v + w, v - w);
+
+        s_v_out = v;
+        s_w_out = w;
+        break;
+    }
+    }
+
+    /* ---------- ④ 舵机 ---------- */
+    servo_update();
+
+    /* ---------- ⑤ 刷新调试结构体 ---------- */
+    dbg_update();
+}

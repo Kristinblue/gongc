@@ -1,0 +1,259 @@
+/**
+  ******************************************************************************
+  * @file    motor.c
+  * @brief   双路直流电机驱动（AT8236 双 H 桥 / TIM1 四路 PWM）
+  ******************************************************************************
+  */
+#include "motor.h"
+#include "tim.h"
+#include "encoder.h"   /* Encoder_GetSpeedL / Encoder_GetSpeedR（起转踢一脚要用）*/
+
+/* ============================================================
+ * 方向定义 —— 实测结论，换电机 / 换线时只改这里
+ *
+ * 右轮：AIN1(PE9) 出 PWM = 倒转，所以正转用 AIN2(PE11/CH2)
+ * 左轮：BIN1(PE13) 出 PWM = 正转，所以正转用 CH3
+ *       反转用 BIN2(PE14/CH4) —— 左右轮都支持正反转
+ *       （早期 PE14 没接通，旧注释写的是"左轮只能正转"，现已不成立）
+ * ============================================================ */
+#define RIGHT_FWD_CH   TIM_CHANNEL_2   /* PE11 / AIN2 */
+#define RIGHT_REV_CH   TIM_CHANNEL_1   /* PE9  / AIN1 */
+#define LEFT_FWD_CH    TIM_CHANNEL_3   /* PE13 / BIN1 */
+#define LEFT_REV_CH    TIM_CHANNEL_4   /* PE14 / BIN2 */
+
+/* TIM1: PSC=8-1（21MHz 计数）, ARR=1050-1，所以 CCR = 1050 就是 100% 占空比 */
+#define MOTOR_DUTY_MAX   1050
+
+/* ============================================================
+ * 电压标定（11.8V 实测，串口 D 命令逐档扫描）
+ *   从静止：58% 才起转（静摩擦），一起转就直接到 ~105mm/s
+ *   转动中：56% 能维持（52mm/s），55% 会慢慢停下
+ *   => 死区本质是电机端需要的固定电压，与电池电压成反比：
+ *        维持 6.67V，起转 6.95V
+ *      占空比 = 需要电压 / 电池电压
+ *   接了电池 ADC 之后，把 MOTOR_VBAT_NOM 换成 Batt_GetVolts() 即可。
+ * ============================================================ */
+#define MOTOR_VBAT_NOM     11.5f   /* 起转占空比的初始猜测值（3S 电池常用区间中值）*/
+#define MOTOR_DZ_VOLT       6.67f  /* 维持死区电压 */
+#define MOTOR_KICK_VOLT     6.95f  /* 起转踢一脚的电压（克服静摩擦）*/
+#define MOTOR_KICK_MMPS     15.0f  /* 实测速度低于它就认为轮子没转，踢一脚 */
+#define MOTOR_KICK_STEP      8    /* 踹了还没动就加大 8 CCR（约 0.76% 占空比）*/
+#define MOTOR_KICK_MAX     800    /* 学习上限（76% 占空比），防止无限加大 */
+#define MOTOR_STALL_TICKS   15u   /* 连续 15 拍（300ms）没转才加大一档，避免换向时误加 */
+#define MOTOR_DZ_RATIO      (MOTOR_DZ_VOLT / MOTOR_KICK_VOLT)   /* 6.67/6.95 = 0.96 */
+
+/* 运行时电池电压：可用串口 VB 命令改（单位 0.01V，如 VB1115 = 11.15V）
+ * 一旦接了电池 ADC，这里直接取实测值即可。*/
+static float s_vbat = MOTOR_VBAT_NOM;
+
+/**
+  * @brief  驱动单个电机
+  * @param  fwd_ch  正转用的通道
+  * @param  rev_ch  反转用的通道
+  * @param  speed   带符号速度 -100 ~ +100
+  * @note   0 时两路都写 0 -> H 桥两个输入都是低 -> 滑行（coast）
+  */
+static void motor_drive(uint32_t fwd_ch, uint32_t rev_ch, int16_t speed)
+{
+    if (speed > MOTOR_DUTY_MAX)
+    {
+        speed = MOTOR_DUTY_MAX;
+    }
+    else if (speed < -MOTOR_DUTY_MAX)
+    {
+        speed = -MOTOR_DUTY_MAX;
+    }
+
+    if (speed > 0)
+    {
+        __HAL_TIM_SET_COMPARE(&htim1, fwd_ch, (uint32_t)speed);
+        __HAL_TIM_SET_COMPARE(&htim1, rev_ch, 0);
+    }
+    else if (speed < 0)
+    {
+        __HAL_TIM_SET_COMPARE(&htim1, fwd_ch, 0);
+        __HAL_TIM_SET_COMPARE(&htim1, rev_ch, (uint32_t)(-speed));
+    }
+    else
+    {
+        __HAL_TIM_SET_COMPARE(&htim1, fwd_ch, 0);
+        __HAL_TIM_SET_COMPARE(&htim1, rev_ch, 0);
+    }
+}
+
+/* 把 -100~+100 的逻辑速度映射到 dz~1050 的实际 CCR，跳过死区（dz 由轮子决定）*/
+static int16_t apply_deadzone(int16_t v, int16_t dz)
+{
+    if (v == 0)
+    {
+        return 0;                                   /* 0 就是不转 */
+    }
+
+    int16_t dir = (v > 0) ? 1 : -1;
+    int16_t mag = (v > 0) ? v : -v;                 /* 1 ~ 100 */
+
+    if (mag > 100)
+    {
+        mag = 100;
+    }
+
+    return (int16_t)(dir * (dz + mag * (MOTOR_DUTY_MAX - dz) / 100));
+}
+
+/* 维持死区 = 学到的起转值 × (6.67 / 6.95)。
+ * 维持和起转本质都是电机端电压，随电池同比例变化，
+ * 所以学会了起转值就等于同时知道了死区，不需要测电池电压。*/ 
+static int16_t deadzone_ccr(int16_t kick)
+{
+    return (int16_t)((float)kick * MOTOR_DZ_RATIO);
+}
+
+/* 电池电压 -> 起转踢一脚的 CCR */
+static int16_t kick_ccr(void)
+{
+    float v = s_vbat;
+
+    if (v < 8.0f)  { v = 8.0f; }
+    if (v > 16.0f) { v = 16.0f; }
+
+    return (int16_t)(((float)MOTOR_DUTY_MAX * MOTOR_KICK_VOLT) / v);
+}
+
+/* 自适应起转：每个轮子一份状态 */
+typedef struct
+{
+    int16_t kick;    /* 学到的起转 CCR */
+    uint8_t stall;   /* 连续卡住的拍数 */
+} WheelAdj;
+
+static WheelAdj s_adj_l;
+static WheelAdj s_adj_r;
+
+/* 单轮输出：
+ *   轮子在转   -> 按维持死区连续给（连续、不抖）
+ *   轮子没转   -> 用学到的值踹一脚；300ms 还不动就加大一档，直到编码器看到它转
+ *   学到的值只往上长：电池只会掉压，掉压就需要更大的占空比。
+ *   开机用 MOTOR_VBAT_NOM 做初始猜测，填偏了最多多踹两脚。
+ *   电池电压 = MOTOR_KICK_VOLT * MOTOR_DUTY_MAX / 学到的值（见 Motor_GetVbat）*/
+static int16_t wheel_out(int16_t cmd, float meas, WheelAdj *a)
+{
+    if (cmd == 0)
+    {
+        a->stall = 0u;
+        return 0;
+    }
+
+    if ((meas < MOTOR_KICK_MMPS) && (meas > -MOTOR_KICK_MMPS))
+    {
+        if (a->stall < 255u) { (a->stall)++; }
+
+        if ((a->stall > MOTOR_STALL_TICKS) && (a->kick < MOTOR_KICK_MAX))
+        {
+            a->kick = (int16_t)(a->kick + MOTOR_KICK_STEP);
+        }
+
+        return (cmd > 0) ? a->kick : (int16_t)(-a->kick);
+    }
+
+    a->stall = 0u;                    /* 转起来了，记住学到的起转值 */
+    return apply_deadzone(cmd, deadzone_ccr(a->kick));
+}
+
+void Motor_Init(void)
+{
+    HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
+    HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2);
+    HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3);
+    HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_4);
+
+    s_adj_l.kick = kick_ccr();   /* 初始猜测，之后靠编码器自己校准 */
+    s_adj_r.kick = kick_ccr();
+
+    Motor_Stop();   /* 上电保持停止，避免松开复位就窜出去 */
+}
+
+void Motor_Set(int16_t left, int16_t right)
+{
+    motor_drive(LEFT_FWD_CH,  LEFT_REV_CH,
+                wheel_out(left,  Encoder_GetSpeedL(), &s_adj_l));
+    motor_drive(RIGHT_FWD_CH, RIGHT_REV_CH,
+                wheel_out(right, Encoder_GetSpeedR(), &s_adj_r));
+}
+
+void Motor_Stop(void)
+{
+    Motor_Set(0, 0);
+}
+
+void Motor_Brake(void)
+{
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, MOTOR_DUTY_MAX);
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_2, MOTOR_DUTY_MAX);
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_3, MOTOR_DUTY_MAX);
+    __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_4, MOTOR_DUTY_MAX);
+}
+
+int16_t Motor_GetPwm(int16_t speed)
+{
+    return apply_deadzone(speed, deadzone_ccr(kick_ccr()));
+}
+
+/* ============================================================
+ * 调试用：原始占空比测试（绕开死区补偿和斩波）
+ *   串口发 D45 -> 两轮都正转 45% 占空比，用来实测起转占空比和对应速度
+ *   串口发 D0  -> 退出测试，恢复正常控制
+ *   Motor_TestUpdate() 由 TIM2 的 20ms 中断调用（替代 Control_Update）
+ * ============================================================ */
+static volatile uint8_t s_test_pct = 0u;   /* 0 = 不在测试模式 */
+
+/* 调试：当前学到的起转占空比（0~100%，取两轮较大值）*/
+uint8_t Motor_GetKickPct(void)
+{
+    int16_t k = (s_adj_l.kick > s_adj_r.kick) ? s_adj_l.kick : s_adj_r.kick;
+
+    return (uint8_t)(((int32_t)k * 100) / MOTOR_DUTY_MAX);
+}
+
+/* 电池电压（不测，用学到的起转占空比反算）：
+ *   kick = MOTOR_KICK_VOLT / vbat * MOTOR_DUTY_MAX  =>  vbat = MOTOR_KICK_VOLT * MOTOR_DUTY_MAX / kick
+ * 学到的值越高说明电压越低。还没学过时返回初始猜测。*/
+float Motor_GetVbat(void)
+{
+    int16_t k = (s_adj_l.kick > s_adj_r.kick) ? s_adj_l.kick : s_adj_r.kick;
+
+    if (k < 100) { return s_vbat; }
+
+    return (MOTOR_KICK_VOLT * (float)MOTOR_DUTY_MAX) / (float)k;
+}
+
+/* 重置学到的起转值，回到按当前电池电压算出来的初始猜测 */
+void Motor_ResetKick(void)
+{
+    s_adj_l.kick  = kick_ccr();
+    s_adj_l.stall = 0u;
+    s_adj_r.kick  = kick_ccr();
+    s_adj_r.stall = 0u;
+}
+
+void Motor_TestDuty(uint8_t pct)
+{
+    if (pct > 100u) { pct = 100u; }
+    s_test_pct = pct;
+    if (pct == 0u) { Motor_Stop(); }
+}
+
+uint8_t Motor_GetTestDuty(void)
+{
+    return s_test_pct;
+}
+
+void Motor_TestUpdate(void)
+{
+    int16_t ccr;
+
+    if (s_test_pct == 0u) { return; }
+
+    ccr = (int16_t)(((uint16_t)s_test_pct * (uint16_t)MOTOR_DUTY_MAX) / 100u);
+    motor_drive(LEFT_FWD_CH,  LEFT_REV_CH,  ccr);
+    motor_drive(RIGHT_FWD_CH, RIGHT_REV_CH, ccr);
+}
