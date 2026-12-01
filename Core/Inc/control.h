@@ -51,6 +51,7 @@ extern "C" {
 #define CTRL_TURN_TOL_DEG  (1.5f)     /* 误差小于它算完成（原 3.0）*/
 #define CTRL_TURN_MAX_W    (6.0f)     /* 转动速度上限（原 25，约 75°/s）*/
 #define CTRL_TURN_BRAKE_TICKS (5u)    /* 到位后刹车拍数（5 × 20ms = 100ms）*/
+#define CTRL_TURN_MS_PER_DEG (40.0f)  /* 满速约 75°/s，1 度 ≈ 40ms，用来放宽多圈转角的超时 */
 
 /* ================= 盲走距离（MOVE_CM） ================= */
 #define CTRL_MOVE_SPEED    (20)       /* 盲走时的逻辑速度（慢速版）*/

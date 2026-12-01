@@ -32,7 +32,9 @@ static volatile float s_v_out;      /* 上一次实际输出的前进分量 */
 static volatile float s_w_out;      /* 上一次实际输出的转向分量 */
 
 /* 定角转向 */
-static float   s_turn_target;
+static float   s_turn_target;       /* 本命令要转的总角度（正 = 右转），不再折算成最短路径 */
+static float   s_turn_acc;          /* 已经实际转过的角度（物理右转为正）*/
+static float   s_turn_last_yaw;     /* 上一拍的航向，用来逐拍累计转角 */
 static uint8_t s_turn_active;
 static uint8_t s_brake_cnt;         /* 到位后剩余刹车拍数 */
 
@@ -43,6 +45,7 @@ static uint8_t s_move_active;
 
 /* 一次性动作的安全计时（TURN / MOVE 兜底）*/
 static uint32_t s_oneshot_ms;      /* 进入 TURN / MOVE 的时刻 */
+static uint32_t s_oneshot_limit_ms;/* 本次动作的时间上限（大角度转向按命令加长）*/
 static int32_t  s_move_last_enc;   /* MOVE 堵转检测用 */
 static uint32_t s_move_last_ms;
 
@@ -368,8 +371,8 @@ void Control_Update(void)
     if (Comm_TakeStop())
     {
         Control_Stop();
-        (void)Comm_TakeTurnAngle(&tmp);
-        (void)Comm_TakeMoveCm(&tmp);
+        /* 不再丢弃停车之后到达的转向 / 直行：comm.c 收到 08 时已经清过一次队列，
+           留在这里的只可能是这次停车之后才发来的新命令，应当执行。*/
         s_v_out = 0.0f;
         s_w_out = 0.0f;
         dbg_update();
@@ -411,7 +414,8 @@ void Control_Update(void)
         s_move_start  = enc_avg();
         s_state       = CTRL_MOVE;
 
-        s_oneshot_ms    = HAL_GetTick();
+        s_oneshot_ms       = HAL_GetTick();
+        s_oneshot_limit_ms = CTRL_ONESHOT_TIMEOUT_MS;
         s_move_last_enc = enc_avg();
         s_move_last_ms  = HAL_GetTick();
     }
@@ -420,11 +424,15 @@ void Control_Update(void)
         s_move_active = 0u;
         s_turn_active = 1u;
         /* 正 = 右转（顺时针）*/
-        s_turn_target = GYRO_GetYaw() + (CTRL_YAW_DIR * (float)tmp);
-        s_brake_cnt   = CTRL_TURN_BRAKE_TICKS;
-        s_state       = CTRL_TURN;
+        s_turn_target    = (float)tmp;
+        s_turn_acc       = 0.0f;
+        s_turn_last_yaw  = GYRO_GetYaw();
+        s_brake_cnt      = CTRL_TURN_BRAKE_TICKS;
+        s_state          = CTRL_TURN;
 
-        s_oneshot_ms  = HAL_GetTick();
+        s_oneshot_ms       = HAL_GetTick();
+        s_oneshot_limit_ms = CTRL_ONESHOT_TIMEOUT_MS +
+                             (uint32_t)(fabsf(s_turn_target) * CTRL_TURN_MS_PER_DEG);
     }
 
     /* ---------- 一次性动作的安全兜底 ----------
@@ -434,7 +442,7 @@ void Control_Update(void)
     {
         uint8_t abort = 0u;
 
-        if ((HAL_GetTick() - s_oneshot_ms) > CTRL_ONESHOT_TIMEOUT_MS)
+        if ((HAL_GetTick() - s_oneshot_ms) > s_oneshot_limit_ms)
         {
             abort = 1u;                                  /* 超时 */
         }
@@ -480,7 +488,14 @@ void Control_Update(void)
     /* ===== 定角转向 ===== */
     case CTRL_TURN:
     {
-        float err = wrap180(s_turn_target - yaw_now);
+        /* 逐拍累计实际转过的角度（20ms 一拍，单拍远小于 180°，wrap180 只用来处理 yaw 在 ±180 折返）。
+           err 现在是"还差多少度"，正 = 还要继续顺时针。*/
+        float dyaw = wrap180(yaw_now - s_turn_last_yaw);
+        float err;
+
+        s_turn_last_yaw = yaw_now;
+        s_turn_acc += CTRL_YAW_DIR * dyaw;
+        err = s_turn_target - s_turn_acc;
 
         g_dbg.turn_err = err;                 /* 供串口观察 */
         g_dbg.turn_tgt = s_turn_target;
@@ -504,7 +519,7 @@ void Control_Update(void)
         }
         else
         {
-            float turn = CTRL_YAW_DIR * err;      /* 统一到"物理右转为正" */
+            float turn = err;                     /* 统一到"物理右转为正" */
             float w;
 
             s_brake_cnt = CTRL_TURN_BRAKE_TICKS; /* 没到位就重置刹车计数 */
