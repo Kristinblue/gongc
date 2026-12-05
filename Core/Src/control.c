@@ -29,6 +29,8 @@ static CtrlState s_state;
 /* 调试观察结构体（供 Live Watch 读取）*/
 volatile DBG_Type    g_dbg;
 static volatile float s_v_out;      /* 上一次实际输出的前进分量 */
+static float s_v_ramp;              /* 斜坡后的前进量，避免 0 -> 满速的阶跃 */
+static uint8_t s_stop_ramp;         /* 1 = 正在斜坡停车（08），减到 0 才断输出 */
 static volatile float s_w_out;      /* 上一次实际输出的转向分量 */
 
 /* 定角转向 */
@@ -41,8 +43,8 @@ static uint8_t s_brake_cnt;         /* 到位后剩余刹车拍数 */
 /* 盲走距离 */
 static int32_t s_move_start;
 static int32_t s_move_target;
-static uint8_t s_move_active;
-
+static uint8_t s_move_active;
+
 /* 一次性动作的安全计时（TURN / MOVE 兜底）*/
 static uint32_t s_oneshot_ms;      /* 进入 TURN / MOVE 的时刻 */
 static uint32_t s_oneshot_limit_ms;/* 本次动作的时间上限（大角度转向按命令加长）*/
@@ -66,8 +68,8 @@ static uint8_t s_yaw_zeroed;
 static float    s_trk_yaw_tgt;      /* 目标航向角（每次收到视觉帧时更新）*/      /* 目标航向角（每次收到视觉帧时更新）*/
 static uint32_t s_trk_rx_cnt;       /* 上一帧的接收计数，用来判断有没有新的视觉帧 */
 static uint8_t  s_trk_tgt_ok;       /* 1 = 已经拿到过视觉帧 */
-static CtrlState s_prev_state;      /* 上一拍的状态，用来检测"刚进入 TRACK" */
-
+static CtrlState s_prev_state;      /* 上一拍的状态，用来检测"刚进入 TRACK" */
+
 /* 可运行时调整的参数（默认值来自 control.h，串口 ASCII 修改）*/
 static float s_pix_dead  = CTRL_PIX_DEAD;      /* PD：已对准死区 px */
 static float s_pix_dead_y = CTRL_PIX_DEAD_Y;   /* PY：前后死区 px */
@@ -216,8 +218,8 @@ void Control_SetKpY(float kp)
     if (kp < 0.0f)  { kp = 0.0f; }
     if (kp > 0.20f) { kp = 0.20f; }
     s_kp_y = kp;
-}
-
+}
+
 /* ---- 运行时可调参数（串口 ASCII 命令，见 comm.c） ---- */
 void Control_SetPixDead(float v)
 {
@@ -275,6 +277,7 @@ void Control_Stop(void)
     s_move_active = 0u;
     s_spd_i_l     = 0.0f;
     s_spd_i_r     = 0.0f;
+    s_v_ramp      = 0.0f;
 }
 
 /* ============================================================
@@ -340,6 +343,39 @@ void Control_SetWheelSpeed(float left, float right)
     Motor_Set(clamp_i16(l, -100, 100), clamp_i16(r, -100, 100));
 }
 
+/* 前进分量斜坡：起步时目标每拍最多涨 CTRL_V_RAMP_STEP，避免从静止一步
+   跳到满速把前轮卸载（后退时车头抬起）。减速和停车不拖，立即跟随目标。 */
+static float ramp_v(float tgt)
+{
+    if ((tgt * s_v_ramp) < 0.0f)
+    {
+        s_v_ramp = 0.0f;                /* 换向：先回 0，下一拍再往反方向加速 */
+        return s_v_ramp;
+    }
+
+    if (fabsf(tgt) > fabsf(s_v_ramp))
+    {
+        float d = tgt - s_v_ramp;
+
+        if (d >  CTRL_V_RAMP_STEP) { d =  CTRL_V_RAMP_STEP; }
+        if (d < -CTRL_V_RAMP_STEP) { d = -CTRL_V_RAMP_STEP; }
+        s_v_ramp += d;
+    }
+    else
+    {
+        s_v_ramp = tgt;
+    }
+    return s_v_ramp;
+}
+
+/* 斜坡停车：把轮速目标按 CTRL_V_STOP_STEP 逐拍减到 0 */
+static float ramp_down(float v)
+{
+    if (v >  CTRL_V_STOP_STEP) { return v - CTRL_V_STOP_STEP; }
+    if (v < -CTRL_V_STOP_STEP) { return v + CTRL_V_STOP_STEP; }
+    return 0.0f;
+}
+
 
 /* ============================================================
  * 20ms 周期调用
@@ -367,13 +403,56 @@ void Control_Update(void)
     s_prev_state = s_state;
 
     /* ---------- 08 停车：任何状态都立刻停（含 TURN / MOVE 中途）----------
-       在串口中断里只置标志，这里在主控制节拍里真正执行，避免抢 PWM。*/
+       在串口中断里只置标志，这里在主控制节拍里真正执行，避免抢 PWM。
+       前进中直接断输出会有一个扭矩阶跃，车头会弹起来，所以先在下面几拍里
+       把轮速目标减到 0（CTRL_V_STOP_STEP），再真正停车。*/
     if (Comm_TakeStop())
     {
-        Control_Stop();
+        /* 斜坡停车的起点用编码器实测速度，而不是上一拍命令值：
+           车已经停着时 s_tgt 可能是旧值，照它减速会让静止的车窜一下。*/
+        float ml = Encoder_GetSpeedL() / (SPD_MMPS_PER_UNIT * SPD_TRIM_L);
+        float mr = Encoder_GetSpeedR() / (SPD_MMPS_PER_UNIT * SPD_TRIM_R);
+
         /* 不再丢弃停车之后到达的转向 / 直行：comm.c 收到 08 时已经清过一次队列，
            留在这里的只可能是这次停车之后才发来的新命令，应当执行。*/
+        s_turn_active = 0u;
+        s_move_active = 0u;
+        s_state       = CTRL_IDLE;
+
+        if ((fabsf(ml) < 0.3f) && (fabsf(mr) < 0.3f))
+        {
+            Control_Stop();              /* 本来就没在动：直接停 */
+        }
+        else
+        {
+            s_tgt_l     = ml;
+            s_tgt_r     = mr;
+            s_stop_ramp = 1u;            /* 下一拍开始斜坡减到 0 */
+        }
+
         s_v_out = 0.0f;
+        s_w_out = 0.0f;
+        dbg_update();
+        return;
+    }
+
+    /* ---------- 斜坡停车进行中 ---------- */
+    if (s_stop_ramp != 0u)
+    {
+        float l = ramp_down(s_tgt_l);
+        float r = ramp_down(s_tgt_r);
+
+        if ((l == 0.0f) && (r == 0.0f))
+        {
+            Control_Stop();              /* 减到 0：断输出并清状态/积分 */
+            s_stop_ramp = 0u;
+        }
+        else
+        {
+            Control_SetWheelSpeed(l, r);
+        }
+
+        s_v_out = l;
         s_w_out = 0.0f;
         dbg_update();
         return;
@@ -555,10 +634,11 @@ void Control_Update(void)
         }
         else
         {
-            int16_t sp = (s_move_target >= 0) ? (int16_t)CTRL_MOVE_SPEED
-                                              : (int16_t)(-CTRL_MOVE_SPEED);
-            Control_SetWheelSpeed((float)sp, (float)sp);
-            s_v_out = (float)sp;
+            float sp = (s_move_target >= 0) ? (float)CTRL_MOVE_SPEED
+                                            : (float)(-CTRL_MOVE_SPEED);
+            sp = ramp_v(sp);
+            Control_SetWheelSpeed(sp, sp);
+            s_v_out = sp;
             s_w_out = 0.0f;
         }
         break;
@@ -614,6 +694,7 @@ void Control_Update(void)
         if (fabsf(dy) < s_pix_dead_y) { v = 0.0f; }
         if (v >  CTRL_V_MAX) { v =  CTRL_V_MAX; }
         if (v < -CTRL_V_MAX) { v = -CTRL_V_MAX; }
+        v = ramp_v(v);
 
         Control_SetWheelSpeed(v + w, v - w);
 

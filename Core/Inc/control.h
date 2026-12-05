@@ -25,6 +25,10 @@ extern "C" {
 #define CTRL_PIX_DEAD_Y    (20.0f)    /* 前后方向的死区（px），单独可调，防止前后反复走 */
 
 #define CTRL_V_MAX         (20.0f)    /* 前进/后退量限幅（对称，慢速版）*/
+#define CTRL_V_RAMP_STEP   (1.0f)     /* 起步时前进量每 20ms 最多增加多少（单位/拍），
+                                         0 -> 20 约 400ms；只限加速，减速/停车立即跟随 */
+#define CTRL_V_STOP_STEP   (2.0f)     /* 08 停车时轮速目标每 20ms 最多减多少（单位/拍），
+                                         20 -> 0 约 200ms；调大停得更快、更颠 */
 #define CTRL_W_MAX         (30.0f)    /* 转向量限幅（慢速版，摇摆就再调小）*/
 
 /* ---------- 视觉 -> 陀螺仪闭环转向 ----------
@@ -36,8 +40,8 @@ extern "C" {
 #define CTRL_TRK_MAX_W     (3.0f)     /* 追踪转向速度上限（3 -> 约 77°/s）*/
 #define CTRL_TRK_TOL_DEG   (1.5f)     /* 角度误差小于它就不再转 */
 
-#define CTRL_RX_TIMEOUT_MS (500u)     /* TRACK 模式下 0.5 秒没收到帧就停车 */
-
+#define CTRL_RX_TIMEOUT_MS (500u)     /* TRACK 模式下 0.5 秒没收到帧就停车 */
+
 /* 一次性动作的安全上限（防止陀螺仪掉线 / 轮子堵转时一直跑）*/
 #define CTRL_ONESHOT_TIMEOUT_MS (10000u)   /* TURN / MOVE 最长执行 10 秒 */
 #define CTRL_MOVE_STALL_MS      (1000u)    /* MOVE 时编码器 1 秒不涨 -> 判定堵转 */
@@ -132,8 +136,8 @@ void Control_SetWheelSpeed(float left, float right);
 /* 运行时调视觉增益（默认值来自 CTRL_KP_X / CTRL_KP_Y）*/
 void Control_SetKpX(float kp);
 void Control_SetKpY(float kp);
-void Control_GetKp(float *kp_x, float *kp_y);
-
+void Control_GetKp(float *kp_x, float *kp_y);
+
 /* ---- 运行时可调参数（USART3 ASCII 命令） ----
  *   PD<px>      已对准死区（像素）
  *   TK<n/1000>  角度误差 -> 转向量（比例）
